@@ -181,6 +181,33 @@ class TestStarEngine(unittest.TestCase):
         self.assertEqual(res["count"], 1200)
         self.assertTrue(res["bg_removed"])
 
+    def test_pure_numpy_pillow_mode_without_cv2_or_scipy(self) -> None:
+        # Simulate Vercel lightweight bundle with only NumPy + Pillow
+        img = Image.new("RGB", (320, 240), (195, 220, 248))
+        draw = ImageDraw.Draw(img)
+        draw.ellipse((110, 50, 210, 175), fill=(195, 145, 120))
+        draw.ellipse((135, 95, 150, 108), fill=(30, 25, 25))
+        draw.ellipse((170, 95, 185, 108), fill=(30, 25, 25))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+
+        with (
+            patch("star_engine.cv2", None),
+            patch("star_engine.cKDTree", None),
+            patch("star_engine._get_segmentation_bundle", return_value=None),
+        ):
+            res_face = transform_image_to_stars(buf.getvalue(), star_count=1500, focus_mode="auto", seed=21)
+            res_const = transform_image_to_stars(
+                buf.getvalue(), star_count=1500, focus_mode="auto", star_style="constellation", seed=21
+            )
+            res_full = transform_image_to_stars(buf.getvalue(), star_count=1200, focus_mode="full", seed=21)
+
+        self.assertEqual(res_face["count"], 1500)
+        self.assertTrue(res_face["bg_removed"])
+        self.assertTrue(res_face["face_mode"])
+        self.assertEqual(res_const["count"], 1500)
+        self.assertEqual(res_full["count"], 1200)
+
     def test_invalid_image_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):
             transform_image_to_stars(b"not-an-image")

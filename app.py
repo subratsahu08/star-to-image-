@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import importlib.util
 from pathlib import Path
 import threading
+import traceback
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
@@ -89,5 +90,11 @@ async def transform_image(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500,
+            detail=f"Server processing error ({type(exc).__name__}): {exc}",
+        ) from exc
 
     return result

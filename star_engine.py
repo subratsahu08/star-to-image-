@@ -1,17 +1,30 @@
-"""Starfield generation and two-stage background-removal-first portrait engine."""
+"""Starfield generation and two-stage background-removal-first portrait engine.
+
+Uses PyTorch/OpenCV/SciPy when available locally, and automatically falls back
+to pure NumPy + Pillow algorithms in lightweight serverless environments (e.g. Vercel).
+"""
 
 from __future__ import annotations
 
+from collections import deque
 import importlib.util
 import io
 import os
 import threading
 from typing import Any
 
-import cv2
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
-from scipy.spatial import cKDTree
+
+try:
+    import cv2  # type: ignore
+except Exception:
+    cv2 = None  # type: ignore
+
+try:
+    from scipy.spatial import cKDTree  # type: ignore
+except Exception:
+    cKDTree = None  # type: ignore
 
 # Natural stellar spectral palette (O/B blue-white, A white, F/G ivory, K amber)
 SPECTRAL_PALETTE = np.array(
@@ -31,17 +44,192 @@ MIN_PROCESS_DIM = 96
 COCO_PERSON_CLASS = 15
 DEEPLAB_WEIGHTS_FILE = "deeplabv3_resnet101_coco-586e9e4e.pth"
 
-_CASCADE_CACHE: dict[str, cv2.CascadeClassifier | None] = {}
+_CASCADE_CACHE: dict[str, Any] = {}
 _SEG_LOCK = threading.Lock()
 _SEG_BUNDLE: tuple[Any, Any, Any] | None = None
 _SEG_UNAVAILABLE = False
 
 
-def _get_cascade(filename: str) -> cv2.CascadeClassifier | None:
+# ---------------------------------------------------------------------------
+# Pure-NumPy / Pillow primitives with optional OpenCV acceleration
+# ---------------------------------------------------------------------------
+
+
+def _gaussian_blur(arr: np.ndarray, sigma: float) -> np.ndarray:
+    """Apply Gaussian blur to a 2D float32 array using OpenCV or separable NumPy."""
+    arr_f = np.ascontiguousarray(arr, dtype=np.float32)
+    if sigma < 0.3:
+        return arr_f
+    if cv2 is not None:
+        return cv2.GaussianBlur(arr_f, (0, 0), sigmaX=sigma).astype(np.float32)
+
+    r = max(1, int(np.ceil(2.5 * sigma)))
+    x = np.arange(-r, r + 1, dtype=np.float32)
+    k = np.exp(-0.5 * (x / np.float32(sigma)) ** 2)
+    k /= k.sum()
+
+    h, w = arr_f.shape
+    pad_y = np.pad(arr_f, ((r, r), (0, 0)), mode="edge")
+    out_y = np.zeros_like(arr_f, dtype=np.float32)
+    for idx, w_k in enumerate(k):
+        out_y += w_k * pad_y[idx : idx + h, :]
+
+    pad_x = np.pad(out_y, ((0, 0), (r, r)), mode="edge")
+    out = np.zeros_like(arr_f, dtype=np.float32)
+    for idx, w_k in enumerate(k):
+        out += w_k * pad_x[:, idx : idx + w]
+    return out
+
+
+def _sobel_mag(arr: np.ndarray) -> np.ndarray:
+    """Compute Sobel gradient magnitude on a 2D float32 array."""
+    arr_f = np.ascontiguousarray(arr, dtype=np.float32)
+    if cv2 is not None:
+        gx = cv2.Sobel(arr_f, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(arr_f, cv2.CV_32F, 0, 1, ksize=3)
+        return np.hypot(gx, gy).astype(np.float32)
+
+    p = np.pad(arr_f, ((1, 1), (1, 1)), mode="edge")
+    h, w = arr_f.shape
+    gx = (
+        -p[:h, :w]
+        + p[:h, 2 : w + 2]
+        - 2.0 * p[1 : h + 1, :w]
+        + 2.0 * p[1 : h + 1, 2 : w + 2]
+        - p[2 : h + 2, :w]
+        + p[2 : h + 2, 2 : w + 2]
+    )
+    gy = (
+        -p[:h, :w]
+        - 2.0 * p[:h, 1 : w + 1]
+        - p[:h, 2 : w + 2]
+        + p[2 : h + 2, :w]
+        + 2.0 * p[2 : h + 2, 1 : w + 1]
+        + p[2 : h + 2, 2 : w + 2]
+    )
+    return np.hypot(gx, gy).astype(np.float32)
+
+
+def _bilateral_smooth(lum: np.ndarray) -> np.ndarray:
+    """Edge-preserving luminance smoothing using OpenCV or vectorized NumPy."""
+    lum_f = np.ascontiguousarray(lum, dtype=np.float32)
+    if cv2 is not None:
+        return cv2.bilateralFilter(lum_f, d=7, sigmaColor=0.07, sigmaSpace=7).astype(np.float32)
+
+    r = 2
+    h, w = lum_f.shape
+    padded = np.pad(lum_f, ((r, r), (r, r)), mode="edge")
+    num = np.zeros_like(lum_f, dtype=np.float32)
+    den = np.zeros_like(lum_f, dtype=np.float32)
+    inv_2s2 = np.float32(-0.5 / (0.075 ** 2))
+    inv_2d2 = np.float32(-0.5 / (2.0 ** 2))
+
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            spatial_w = np.float32(np.exp((dx * dx + dy * dy) * inv_2d2))
+            nbr = padded[r + dy : r + dy + h, r + dx : r + dx + w]
+            diff = nbr - lum_f
+            weight = spatial_w * np.exp(diff * diff * inv_2s2)
+            num += weight * nbr
+            den += weight
+    return (num / np.maximum(den, np.float32(1e-6))).astype(np.float32)
+
+
+def _resize_array(arr: np.ndarray, nw: int, nh: int, downsample: bool = False) -> np.ndarray:
+    """Resize a 2D or 3D float32 array cleanly via OpenCV or Pillow."""
+    arr_f = np.ascontiguousarray(arr, dtype=np.float32)
+    if cv2 is not None:
+        interp = cv2.INTER_AREA if downsample else cv2.INTER_LINEAR
+        return cv2.resize(arr_f, (nw, nh), interpolation=interp).astype(np.float32)
+
+    u8 = np.clip(arr_f * 255.0, 0, 255).astype(np.uint8)
+    mode = "RGB" if arr_f.ndim == 3 else "L"
+    resample = Image.Resampling.BILINEAR if not downsample else Image.Resampling.LANCZOS
+    resized = Image.fromarray(u8, mode=mode).resize((nw, nh), resample)
+    return (np.asarray(resized, dtype=np.float32) / np.float32(255.0)).astype(np.float32)
+
+
+def _enhance_contrast(lum_norm: np.ndarray) -> np.ndarray:
+    """Apply gentle adaptive contrast enhancement via CLAHE or Pillow equalize."""
+    lum_u8 = np.clip(lum_norm * 255.0, 0, 255).astype(np.uint8)
+    if cv2 is not None:
+        clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+        enh = clahe.apply(lum_u8).astype(np.float32) / np.float32(255.0)
+    else:
+        enh = np.asarray(ImageOps.equalize(Image.fromarray(lum_u8, mode="L")), dtype=np.float32) / np.float32(255.0)
+    return np.clip(np.float32(0.74) * lum_norm + np.float32(0.26) * enh, 0.0, 1.0).astype(np.float32)
+
+
+def _skin_mask_rgb(rgb: np.ndarray) -> np.ndarray:
+    """Return boolean mask of skin-toned pixels using perceptual YCbCr thresholds."""
+    r = rgb[..., 0] * np.float32(255.0)
+    g = rgb[..., 1] * np.float32(255.0)
+    b = rgb[..., 2] * np.float32(255.0)
+    cb = np.float32(128.0) - np.float32(0.168736) * r - np.float32(0.331264) * g + np.float32(0.5) * b
+    cr = np.float32(128.0) + np.float32(0.5) * r - np.float32(0.418688) * g - np.float32(0.081312) * b
+    return (cr >= 132.0) & (cr <= 178.0) & (cb >= 75.0) & (cb <= 132.0)
+
+
+def _connected_component_boxes(binary: np.ndarray) -> list[tuple[int, int, int, int, int]]:
+    """Return (x, y, w, h, area) bounding stats for True components in a 2D boolean mask."""
+    if cv2 is not None:
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(binary.astype(np.uint8))
+        return [
+            (int(stats[idx, 0]), int(stats[idx, 1]), int(stats[idx, 2]), int(stats[idx, 3]), int(stats[idx, 4]))
+            for idx in range(1, num_labels)
+        ]
+
+    h, w = binary.shape
+    visited = np.zeros((h, w), dtype=bool)
+    ys, xs = np.where(binary)
+    boxes: list[tuple[int, int, int, int, int]] = []
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if visited[sy, sx]:
+            continue
+        visited[sy, sx] = True
+        q: deque[tuple[int, int]] = deque([(sy, sx)])
+        min_x = max_x = sx
+        min_y = max_y = sy
+        area = 0
+        while q:
+            cy, cx = q.popleft()
+            area += 1
+            if cx < min_x:
+                min_x = cx
+            elif cx > max_x:
+                max_x = cx
+            if cy < min_y:
+                min_y = cy
+            elif cy > max_y:
+                max_y = cy
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h and 0 <= nx < w and binary[ny, nx] and not visited[ny, nx]:
+                    visited[ny, nx] = True
+                    q.append((ny, nx))
+        boxes.append((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1, area))
+    return boxes
+
+
+# ---------------------------------------------------------------------------
+# Optional DeepLabV3 / Haar Cascade loaders
+# ---------------------------------------------------------------------------
+
+
+def _get_cascade(filename: str) -> Any | None:
     """Load and cache an OpenCV Haar cascade classifier safely."""
+    if cv2 is None:
+        return None
     if filename in _CASCADE_CACHE:
         return _CASCADE_CACHE[filename]
-    path = os.path.join(cv2.data.haarcascades, filename)
+    data_mod = getattr(cv2, "data", None)
+    casc_dir = getattr(data_mod, "haarcascades", None) if data_mod is not None else None
+    if not casc_dir:
+        _CASCADE_CACHE[filename] = None
+        return None
+    path = os.path.join(casc_dir, filename)
+    if not os.path.exists(path):
+        _CASCADE_CACHE[filename] = None
+        return None
     cascade = cv2.CascadeClassifier(path)
     result = None if cascade.empty() else cascade
     _CASCADE_CACHE[filename] = result
@@ -49,7 +237,7 @@ def _get_cascade(filename: str) -> cv2.CascadeClassifier | None:
 
 
 def _get_segmentation_bundle() -> tuple[Any, Any, Any] | None:
-    """Lazily load cached DeepLabV3 COCO segmentation model on GPU/CPU without downloading."""
+    """Lazily load cached DeepLabV3 COCO segmentation model when PyTorch is installed."""
     global _SEG_BUNDLE, _SEG_UNAVAILABLE
     if _SEG_UNAVAILABLE:
         return None
@@ -88,8 +276,13 @@ def _get_segmentation_bundle() -> tuple[Any, Any, Any] | None:
 
 
 def warm_background_remover() -> bool:
-    """Pre-load the segmentation model so the first user upload responds fast."""
+    """Pre-load the segmentation model so the first local upload responds fast."""
     return _get_segmentation_bundle() is not None
+
+
+# ---------------------------------------------------------------------------
+# Star sampling & relaxation
+# ---------------------------------------------------------------------------
 
 
 def _sample_spectral_colors(
@@ -141,7 +334,7 @@ def _relax_star_positions(
     aspect: float,
     iterations: int = 4,
 ) -> np.ndarray:
-    """Apply fast density-adaptive spatial repulsion via cKDTree to avoid clumping."""
+    """Apply fast density-adaptive spatial repulsion via cKDTree or pure-NumPy grid hash."""
     count = len(coords)
     if count < 4:
         return coords
@@ -155,41 +348,82 @@ def _relax_star_positions(
     search_cap = float(np.percentile(local_r, 95)) * 1.18
     max_step = 0.44 * base_spacing
 
-    for _ in range(iterations):
-        tree = cKDTree(pts)
-        pairs = tree.query_pairs(r=search_cap, output_type="ndarray")
-        if len(pairs) == 0:
-            break
+    if cKDTree is not None:
+        for _ in range(iterations):
+            tree = cKDTree(pts)
+            pairs = tree.query_pairs(r=search_cap, output_type="ndarray")
+            if len(pairs) == 0:
+                break
 
-        i = pairs[:, 0]
-        j = pairs[:, 1]
-        diff = pts[i] - pts[j]
-        dist = np.hypot(diff[:, 0], diff[:, 1])
-        target = 0.5 * (local_r[i] + local_r[j])
+            i = pairs[:, 0]
+            j = pairs[:, 1]
+            diff = pts[i] - pts[j]
+            dist = np.hypot(diff[:, 0], diff[:, 1])
+            target = 0.5 * (local_r[i] + local_r[j])
 
-        mask = (dist > 1e-9) & (dist < target)
-        if not np.any(mask):
-            break
+            mask = (dist > 1e-9) & (dist < target)
+            if not np.any(mask):
+                break
 
-        i = i[mask]
-        j = j[mask]
-        diff = diff[mask]
-        dist = dist[mask]
-        overlap = (target[mask] - dist) * 0.38
-        push = (diff / dist[:, None]) * np.minimum(overlap, max_step)[:, None]
+            i = i[mask]
+            j = j[mask]
+            diff = diff[mask]
+            dist = dist[mask]
+            overlap = (target[mask] - dist) * 0.38
+            push = (diff / dist[:, None]) * np.minimum(overlap, max_step)[:, None]
 
-        delta = np.zeros_like(pts)
-        np.add.at(delta, i, push)
-        np.add.at(delta, j, -push)
+            delta = np.zeros_like(pts)
+            np.add.at(delta, i, push)
+            np.add.at(delta, j, -push)
 
-        disp_mag = np.hypot(delta[:, 0], delta[:, 1])
-        over = disp_mag > max_step
-        if np.any(over):
-            delta[over] *= (max_step / disp_mag[over])[:, None]
+            disp_mag = np.hypot(delta[:, 0], delta[:, 1])
+            over = disp_mag > max_step
+            if np.any(over):
+                delta[over] *= (max_step / disp_mag[over])[:, None]
 
-        pts += delta
-        pts[:, 0] = np.clip(pts[:, 0], 0.0, aspect)
-        pts[:, 1] = np.clip(pts[:, 1], 0.0, 1.0)
+            pts += delta
+            pts[:, 0] = np.clip(pts[:, 0], 0.0, aspect)
+            pts[:, 1] = np.clip(pts[:, 1], 0.0, 1.0)
+    else:
+        cell = max(search_cap, 1e-4)
+        cols = max(1, int(np.ceil(aspect / cell)) + 2)
+        shifts = ((0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5))
+        for it in range(iterations):
+            sx, sy = shifts[it % 4]
+            gx = np.floor(pts[:, 0] / cell + sx).astype(np.int64) + 1
+            gy = np.floor(pts[:, 1] / cell + sy).astype(np.int64) + 1
+            cid = gy * cols + gx
+            order = np.argsort(cid, kind="mergesort")
+            cid_sorted = cid[order]
+
+            delta = np.zeros_like(pts)
+            for offset in (1, 2, 3):
+                if len(order) <= offset:
+                    break
+                same = cid_sorted[:-offset] == cid_sorted[offset:]
+                if not np.any(same):
+                    continue
+                i = order[:-offset][same]
+                j = order[offset:][same]
+                diff = pts[i] - pts[j]
+                dist = np.hypot(diff[:, 0], diff[:, 1])
+                target = 0.5 * (local_r[i] + local_r[j])
+                mask = (dist > 1e-9) & (dist < target)
+                if not np.any(mask):
+                    continue
+                overlap = (target[mask] - dist[mask]) * 0.38
+                push = (diff[mask] / dist[mask, None]) * np.minimum(overlap, max_step)[:, None]
+                np.add.at(delta, i[mask], push)
+                np.add.at(delta, j[mask], -push)
+
+            disp_mag = np.hypot(delta[:, 0], delta[:, 1])
+            over = disp_mag > max_step
+            if np.any(over):
+                delta[over] *= (max_step / disp_mag[over])[:, None]
+
+            pts += delta
+            pts[:, 0] = np.clip(pts[:, 0], 0.0, aspect)
+            pts[:, 1] = np.clip(pts[:, 1], 0.0, 1.0)
 
     out = np.empty_like(coords)
     out[:, 0] = pts[:, 0] / aspect
@@ -289,6 +523,11 @@ def generate_initial_sky(star_count: int = 10000, seed: int | None = None) -> di
     }
 
 
+# ---------------------------------------------------------------------------
+# Stage 1: Image decode & background removal
+# ---------------------------------------------------------------------------
+
+
 def _decode_image_arrays(image_bytes: bytes) -> tuple[np.ndarray, np.ndarray, int, int]:
     """Decode uploaded bytes into normalized RGB float32 and alpha mask scaled up to MAX_DETECT_DIM."""
     if not image_bytes:
@@ -373,22 +612,17 @@ def _predict_deeplab_mask(rgb: np.ndarray) -> tuple[np.ndarray, bool] | None:
         raw_mask = fg_prob
         is_person = False
 
-    resized = cv2.resize(raw_mask.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+    resized = _resize_array(raw_mask.astype(np.float32), w, h, downsample=False)
     clean_mask = np.clip((resized - np.float32(0.30)) / np.float32(0.50), 0.0, 1.0).astype(np.float32)
-    clean_mask = cv2.GaussianBlur(clean_mask, (0, 0), sigmaX=1.8).astype(np.float32)
+    clean_mask = _gaussian_blur(clean_mask, 1.8)
     return clean_mask, is_person
 
 
 def _grabcut_mask(rgb: np.ndarray) -> np.ndarray | None:
-    """Fallback foreground segmentation for non-COCO subjects against cluttered borders."""
-    h, w = rgb.shape[:2]
-    lum = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
-    border_lum = float(
-        np.mean(np.concatenate([lum[:4, :].ravel(), lum[:, :4].ravel(), lum[:, -4:].ravel()]))
-    )
-    if border_lum < 0.14:
+    """Fast OpenCV GrabCut fallback when cv2 is installed."""
+    if cv2 is None:
         return None
-
+    h, w = rgb.shape[:2]
     bgr_u8 = cv2.cvtColor((np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
     scale = min(1.0, 150.0 / float(max(h, w)))
     sw = max(24, int(round(w * scale)))
@@ -442,8 +676,68 @@ def _grabcut_mask(rgb: np.ndarray) -> np.ndarray | None:
     if fg_cov < 0.04 or fg_cov > 0.88:
         return None
 
-    fg_full = cv2.resize(cv2.GaussianBlur(fg_small, (0, 0), 1.8), (w, h), interpolation=cv2.INTER_LINEAR)
+    fg_full = _resize_array(_gaussian_blur(fg_small, 1.8), w, h, downsample=False)
     return fg_full.astype(np.float32)
+
+
+def _np_foreground_mask(rgb: np.ndarray) -> np.ndarray | None:
+    """Pure NumPy/Pillow border-flood foreground segmentation for serverless environments."""
+    h, w = rgb.shape[:2]
+    scale = min(1.0, 140.0 / float(max(h, w)))
+    sw = max(24, int(round(w * scale)))
+    sh = max(24, int(round(h * scale)))
+    s = _resize_array(rgb, sw, sh, downsample=True)
+
+    lum = 0.299 * s[..., 0] + 0.587 * s[..., 1] + 0.114 * s[..., 2]
+    rg = (s[..., 0] - s[..., 1]) * 1.4
+    yb = (0.5 * (s[..., 0] + s[..., 1]) - s[..., 2]) * 1.4
+    feat = np.stack([lum, rg, yb], axis=-1)
+
+    border = np.vstack(
+        [
+            feat[: max(2, sh // 16), :, :].reshape(-1, 3),
+            feat[:, : max(2, sw // 16), :].reshape(-1, 3),
+            feat[:, -max(2, sw // 16) :, :].reshape(-1, 3),
+        ]
+    )
+    step = max(1, len(border) // 40)
+    b_pts = border[::step][:40]
+    flat = feat.reshape(-1, 3)
+    dist = np.sqrt(((flat[:, None, :] - b_pts[None, :, :]) ** 2).sum(axis=2).min(axis=1)).reshape(sh, sw)
+
+    skin = _skin_mask_rgb(s) & (dist > 0.14)
+    bg_cand = (dist < 0.24) & (~skin)
+    bg_cand[:2, :] = True
+    bg_cand[:, :2] = True
+    bg_cand[:, -2:] = True
+
+    visited = np.zeros((sh, sw), dtype=bool)
+    visited[0, :] = bg_cand[0, :]
+    visited[:, 0] = bg_cand[:, 0]
+    visited[:, -1] = bg_cand[:, -1]
+    # Also seed outer sky/border-matching patches in upper 40%
+    upper_bg = (dist < 0.15) & (~skin)
+    upper_bg[int(0.42 * sh) :, :] = False
+    visited |= upper_bg
+
+    for _ in range(max(sh, sw)):
+        nbr = visited.copy()
+        nbr[1:, :] |= visited[:-1, :]
+        nbr[:-1, :] |= visited[1:, :]
+        nbr[:, 1:] |= visited[:, :-1]
+        nbr[:, :-1] |= visited[:, 1:]
+        nxt = nbr & bg_cand
+        if np.array_equal(nxt, visited):
+            break
+        visited = nxt
+
+    fg_small = (~visited).astype(np.float32)
+    fg_cov = float(fg_small.mean())
+    if fg_cov < 0.04 or fg_cov > 0.90:
+        return None
+
+    fg_blurred = _gaussian_blur(fg_small, 1.5)
+    return _resize_array(fg_blurred, w, h, downsample=False)
 
 
 def _remove_background_first(
@@ -465,17 +759,22 @@ def _remove_background_first(
     seg_res = _predict_deeplab_mask(rgb)
     if seg_res is not None:
         fg_mask, is_person = seg_res
-        clean_rgb = (rgb * fg_mask[..., None]).astype(np.float32)
-        clean_alpha = (alpha_mask * fg_mask).astype(np.float32)
-        return clean_rgb, clean_alpha, True, is_person
+        return (rgb * fg_mask[..., None]).astype(np.float32), (alpha_mask * fg_mask).astype(np.float32), True, is_person
 
     gc_mask = _grabcut_mask(rgb)
     if gc_mask is not None:
-        clean_rgb = (rgb * gc_mask[..., None]).astype(np.float32)
-        clean_alpha = (alpha_mask * gc_mask).astype(np.float32)
-        return clean_rgb, clean_alpha, True, False
+        return (rgb * gc_mask[..., None]).astype(np.float32), (alpha_mask * gc_mask).astype(np.float32), True, False
+
+    np_mask = _np_foreground_mask(rgb)
+    if np_mask is not None:
+        return (rgb * np_mask[..., None]).astype(np.float32), (alpha_mask * np_mask).astype(np.float32), True, False
 
     return rgb, alpha_mask, False, False
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Face / Head / Subject extraction on background-removed foreground
+# ---------------------------------------------------------------------------
 
 
 def _nms_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
@@ -534,7 +833,10 @@ def _map_rotated_box(
 
 
 def _detect_faces(rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
-    """Detect human faces on a 440px downscaled background-removed image for fast serverless latency."""
+    """Detect human faces when OpenCV Haar cascades are available."""
+    if cv2 is None:
+        return []
+
     h, w = rgb.shape[:2]
     det_scale = min(1.0, 440.0 / float(max(h, w)))
     dw = max(32, int(round(w * det_scale)))
@@ -594,7 +896,6 @@ def _detect_faces(rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
     if not raw_boxes:
         return []
 
-    # Map bounding boxes back from detection resolution to full working image coordinates
     inv_scale_x = float(w) / float(dw)
     inv_scale_y = float(h) / float(dh)
     scaled_boxes = [
@@ -660,47 +961,43 @@ def _extract_head_fallback_from_fg(
     alpha_fg: np.ndarray,
     is_person: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float], bool] | None:
-    """When Haar finds 0 faces on a background-removed foreground, isolate head or subject."""
+    """Isolate upper face/head skin clusters (works even without OpenCV Haar)."""
     h, w = rgb_fg.shape[:2]
     ys, xs = np.where(alpha_fg > 0.25)
     if len(xs) < 16 or len(ys) < 16:
         return None
 
-    # First look for a prominent skin-toned head region strictly inside the clean foreground
-    bgr_u8 = cv2.cvtColor((np.clip(rgb_fg, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
-    ycrcb = cv2.cvtColor(bgr_u8, cv2.COLOR_BGR2YCrCb)
-    skin = (
-        (alpha_fg > 0.35)
-        & (ycrcb[..., 1] >= 132)
-        & (ycrcb[..., 1] <= 178)
-        & (ycrcb[..., 2] >= 75)
-        & (ycrcb[..., 2] <= 132)
-    ).astype(np.uint8)
+    # Downscale to <=140px for fast connected-components skin head clustering
+    scale = min(1.0, 140.0 / float(max(h, w)))
+    sw = max(16, int(round(w * scale)))
+    sh = max(16, int(round(h * scale)))
+    rgb_s = _resize_array(rgb_fg, sw, sh, downsample=True) if scale < 1.0 else rgb_fg
+    alpha_s = _resize_array(alpha_fg, sw, sh, downsample=True) if scale < 1.0 else alpha_fg
 
-    # First look for a prominent skin-toned head region in the upper ~55% of the foreground
+    skin = (alpha_s > 0.35) & _skin_mask_rgb(rgb_s)
     fx0, fx1 = int(xs.min()), int(xs.max())
     fy0, fy1 = int(ys.min()), int(ys.max())
-    upper_cut = fy0 + int(round((fy1 - fy0) * 0.56))
-    skin[upper_cut:, :] = 0
+    upper_cut_s = int(round((fy0 + (fy1 - fy0) * 0.58) * (sh / float(h))))
+    skin[upper_cut_s:, :] = False
 
-    fg_area = float((alpha_fg > 0.35).sum())
-    if float(skin.sum()) >= max(60.0, 0.015 * fg_area):
-        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(skin)
-        if num_labels > 1:
-            areas = stats[1:, cv2.CC_STAT_AREA]
-            max_area = int(areas.max())
-            if max_area >= 50:
+    fg_area = float((alpha_s > 0.35).sum())
+    if float(skin.sum()) >= max(16.0, 0.015 * fg_area):
+        comps = _connected_component_boxes(skin)
+        if comps:
+            max_area = max(c[4] for c in comps)
+            if max_area >= 12:
+                inv_x = float(w) / float(sw)
+                inv_y = float(h) / float(sh)
                 yy, xx = np.mgrid[0:h, 0:w]
                 head_m = np.zeros((h, w), dtype=np.float32)
                 x_min, y_min, x_max, y_max = w, h, 0, 0
-                for lbl_idx in range(1, num_labels):
-                    sx, sy, sw_b, sh_b, s_area = stats[lbl_idx]
-                    if s_area < max(50, int(0.22 * max_area)):
+                for sx, sy, sw_b, sh_b, s_area in comps:
+                    if s_area < max(12, int(0.22 * max_area)):
                         continue
-                    cx = sx + 0.50 * sw_b
-                    cy = sy + 0.40 * sh_b
-                    rx = max(0.76 * sw_b, 0.11 * w)
-                    ry = max(0.94 * sh_b, 0.15 * h)
+                    cx = (sx + 0.50 * sw_b) * inv_x
+                    cy = (sy + 0.36 * min(sh_b, sw_b * 1.45)) * inv_y
+                    rx = max(0.76 * sw_b * inv_x, 0.11 * w)
+                    ry = max(min(0.92 * sh_b * inv_y, rx * 1.32), 0.15 * h)
                     x_min = min(x_min, max(0, int(np.floor(cx - rx * 1.15))))
                     x_max = max(x_max, min(w, int(np.ceil(cx + rx * 1.15))))
                     y_min = min(y_min, max(0, int(np.floor(cy - ry * 1.15))))
@@ -724,10 +1021,9 @@ def _extract_head_fallback_from_fg(
                         True,
                     )
 
-    # If COCO confirmed a person silhouette (e.g. silhouette/dark face), isolate upper head ~46%
     if is_person and (fy1 - fy0) > 40:
         head_bottom = fy0 + int(round((fy1 - fy0) * 0.46))
-        head_ys, head_xs = np.where(alpha_fg[fy0:head_bottom, fx0:fx1] > 0.25)
+        _, head_xs = np.where(alpha_fg[fy0:head_bottom, fx0:fx1] > 0.25)
         if len(head_xs) > 16:
             x_min = max(0, fx0 + int(head_xs.min()) - 8)
             x_max = min(w, fx0 + int(head_xs.max()) + 8)
@@ -739,7 +1035,6 @@ def _extract_head_fallback_from_fg(
                 round((x_max - x_min) / float(w), 4),
                 round((y_max - y_min) / float(h), 4),
             ]
-            # Soft bottom fade on chin/neck
             mask = np.ones((y_max - y_min, x_max - x_min), dtype=np.float32)
             fade_h = max(8, int(round((y_max - y_min) * 0.22)))
             mask[-fade_h:, :] *= np.linspace(1.0, 0.0, fade_h, dtype=np.float32)[:, None]
@@ -795,47 +1090,49 @@ def _resize_working_arrays(
     if max_dim <= MAX_PROCESS_DIM and max_dim >= MIN_PROCESS_DIM:
         return rgb, alpha_mask, region_mask
 
-    scale = (MAX_PROCESS_DIM / float(max_dim)) if max_dim > MAX_PROCESS_DIM else (MIN_PROCESS_DIM / float(max_dim))
+    downsample = max_dim > MAX_PROCESS_DIM
+    scale = (MAX_PROCESS_DIM / float(max_dim)) if downsample else (MIN_PROCESS_DIM / float(max_dim))
     nw = max(8, int(round(w * scale)))
     nh = max(8, int(round(h * scale)))
 
-    rgb_r = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
-    alpha_r = cv2.resize(alpha_mask, (nw, nh), interpolation=cv2.INTER_LINEAR)
-    mask_r = cv2.resize(region_mask, (nw, nh), interpolation=cv2.INTER_LINEAR)
-    return rgb_r.astype(np.float32), alpha_r.astype(np.float32), mask_r.astype(np.float32)
+    return (
+        _resize_array(rgb, nw, nh, downsample=downsample),
+        _resize_array(alpha_mask, nw, nh, downsample=False),
+        _resize_array(region_mask, nw, nh, downsample=False),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Density & salience map generation
+# ---------------------------------------------------------------------------
 
 
 def _compute_face_constellation_maps(
     rgb: np.ndarray,
     alpha_mask: np.ndarray,
     face_mask: np.ndarray,
-    face_count: int,
     detail_boost: float,
     star_style: str,
     invert: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build photographic stipple or line-constellation density maps for human faces."""
-    h, w = rgb.shape[:2]
     lum = (0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]).astype(np.float32)
     if invert:
         lum = (np.float32(1.0) - lum).astype(np.float32)
 
     combined_mask = (face_mask * alpha_mask).astype(np.float32)
-    lum_b = cv2.bilateralFilter(lum, d=7, sigmaColor=0.07, sigmaSpace=7)
+    lum_b = _bilateral_smooth(lum)
     valid = combined_mask > 0.30
     valid_vals = lum_b[valid] if np.any(valid) else lum_b.ravel()
     p2, p98 = (float(v) for v in np.percentile(valid_vals, [2.0, 98.0]))
     if p98 - p2 > 0.04:
-        lum_n = np.clip((lum_b - np.float32(p2)) / np.float32(p98 - p2), 0.0, 1.0)
+        lum_n = np.clip((lum_b - np.float32(p2)) / np.float32(p98 - p2), 0.0, 1.0).astype(np.float32)
     else:
-        lum_n = np.clip(lum_b, 0.0, 1.0)
+        lum_n = np.clip(lum_b, 0.0, 1.0).astype(np.float32)
 
-    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
-    lum_clahe = (clahe.apply(np.clip(lum_n * 255.0, 0, 255).astype(np.uint8)).astype(np.float32) / np.float32(255.0))
-    lum_photo = np.clip(np.float32(0.74) * lum_n + np.float32(0.26) * lum_clahe, 0.0, 1.0)
-
-    g_fine = cv2.GaussianBlur(lum_photo, (0, 0), sigmaX=0.85)
-    g_broad = cv2.GaussianBlur(lum_photo, (0, 0), sigmaX=2.6)
+    lum_photo = _enhance_contrast(lum_n)
+    g_fine = _gaussian_blur(lum_photo, 0.85)
+    g_broad = _gaussian_blur(lum_photo, 2.6)
     bright_catch = np.clip((g_fine - g_broad) / np.float32(0.11), 0.0, 1.0)
     hair_rim = np.clip((g_broad - g_fine) / np.float32(0.18), 0.0, 1.0) * (lum_photo < np.float32(0.28))
 
@@ -855,7 +1152,6 @@ def _compute_face_constellation_maps(
         salience = (density / max(d_max, 1e-5)).astype(np.float32)
         return density.astype(np.float32), salience, feature_lines.astype(np.float32)
 
-    # Photographic Match (default): smooth accurate shading, crisp eye catchlights, gentle hair framing
     gamma_val = np.float32(1.08 - 0.22 * detail_boost)
     density = np.clip(
         (lum_photo ** gamma_val)
@@ -889,17 +1185,11 @@ def _compute_scene_maps(
     else:
         lum_norm = np.clip(lum, 0.0, 1.0).astype(np.float32)
 
-    lum_u8 = np.clip(lum_norm * 255.0, 0, 255).astype(np.uint8)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    lum_clahe = (clahe.apply(lum_u8).astype(np.float32) / np.float32(255.0)).astype(np.float32)
-    lum_enh = np.clip(np.float32(0.65) * lum_norm + np.float32(0.35) * lum_clahe, 0.0, 1.0).astype(np.float32)
+    lum_enh = _enhance_contrast(lum_norm)
+    blur_small = _gaussian_blur(lum_enh, 0.9)
+    blur_mid = _gaussian_blur(lum_enh, 3.0)
 
-    blur_small = cv2.GaussianBlur(lum_enh, (0, 0), sigmaX=0.9)
-    blur_mid = cv2.GaussianBlur(lum_enh, (0, 0), sigmaX=3.0)
-
-    gx = cv2.Sobel(blur_small, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(blur_small, cv2.CV_32F, 0, 1, ksize=3)
-    grad_raw = np.hypot(gx, gy)
+    grad_raw = _sobel_mag(blur_small)
     grad_scale = float(np.percentile(grad_raw, 99.2))
     grad = (np.clip(grad_raw / max(grad_scale, 1e-5), 0.0, 1.0) ** 0.75).astype(np.float32)
 
@@ -914,16 +1204,7 @@ def _compute_scene_maps(
     eff_detail = detail_boost * 0.55
     density = ((1.0 - eff_detail) * (lum_enh ** 1.05) + eff_detail * detail_map) * alpha_mask
 
-    # Gently prioritize skin/face pixels over bright patterned clothing
-    bgr_u8 = cv2.cvtColor((np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
-    ycrcb = cv2.cvtColor(bgr_u8, cv2.COLOR_BGR2YCrCb)
-    skin_area = (
-        (ycrcb[..., 1] >= 132)
-        & (ycrcb[..., 1] <= 178)
-        & (ycrcb[..., 2] >= 75)
-        & (ycrcb[..., 2] <= 132)
-    ).astype(np.float32)
-    skin_soft = cv2.GaussianBlur(skin_area, (0, 0), sigmaX=5.0)
+    skin_soft = _gaussian_blur(_skin_mask_rgb(rgb).astype(np.float32), 4.5)
     density = density * (np.float32(1.0) + np.float32(0.65) * skin_soft)
 
     if soft_border:
@@ -974,7 +1255,6 @@ def transform_image_to_stars(
             rgb=rgb,
             alpha_mask=alpha_mask,
             face_mask=face_mask,
-            face_count=len(faces),
             detail_boost=detail_boost,
             star_style=star_style,
             invert=invert,
@@ -990,7 +1270,6 @@ def transform_image_to_stars(
                     rgb=rgb,
                     alpha_mask=alpha_mask,
                     face_mask=region_mask,
-                    face_count=1,
                     detail_boost=detail_boost,
                     star_style=star_style,
                     invert=invert,
