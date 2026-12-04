@@ -906,29 +906,73 @@
     }
   }
 
+  async function prepareUploadFile(file) {
+    const MAX_VERCEL_SAFE_BYTES = 3.2 * 1024 * 1024;
+    if (file.size <= MAX_VERCEL_SAFE_BYTES) {
+      return file;
+    }
+
+    const imgUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("Could not read image."));
+        el.src = imgUrl;
+      });
+
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const maxDim = 1500;
+      const scale = Math.min(1, maxDim / Math.max(w, h));
+      const outW = Math.max(1, Math.round(w * scale));
+      const outH = Math.max(1, Math.round(h * scale));
+
+      const off = document.createElement("canvas");
+      off.width = outW;
+      off.height = outH;
+      const octx = off.getContext("2d");
+      octx.drawImage(img, 0, 0, outW, outH);
+
+      const mime = file.type === "image/png" ? "image/png" : "image/jpeg";
+      const blob = await new Promise((resolve) => off.toBlob(resolve, mime, 0.90));
+      if (!blob) return file;
+
+      if (blob.size > MAX_VERCEL_SAFE_BYTES && mime === "image/png") {
+        const jpgBlob = await new Promise((resolve) => off.toBlob(resolve, "image/jpeg", 0.90));
+        if (jpgBlob) return new File([jpgBlob], "upload.jpg", { type: "image/jpeg" });
+      }
+      return new File([blob], file.name || "upload.jpg", { type: blob.type });
+    } finally {
+      URL.revokeObjectURL(imgUrl);
+    }
+  }
+
   async function processImageFile(file) {
     if (!file) return;
     if (state.isProcessing) return;
 
     state.isProcessing = true;
-    state.currentFile = file;
-
-    // Load original image for optional "Peek Original" comparison
-    if (state.originalObjectUrl) {
-      URL.revokeObjectURL(state.originalObjectUrl);
-    }
-    state.originalObjectUrl = URL.createObjectURL(file);
-    const previewImg = new Image();
-    previewImg.onload = () => {
-      state.originalImage = previewImg;
-    };
-    previewImg.src = state.originalObjectUrl;
 
     showStatus("Weaving your image with stars...");
 
     try {
+      const uploadFile = await prepareUploadFile(file);
+      state.currentFile = uploadFile;
+
+      // Load image for optional "Peek Original" comparison
+      if (state.originalObjectUrl) {
+        URL.revokeObjectURL(state.originalObjectUrl);
+      }
+      state.originalObjectUrl = URL.createObjectURL(uploadFile);
+      const previewImg = new Image();
+      previewImg.onload = () => {
+        state.originalImage = previewImg;
+      };
+      previewImg.src = state.originalObjectUrl;
+
       const form = new FormData();
-      form.append("file", file);
+      form.append("file", uploadFile);
       form.append("star_count", String(state.starCount));
       form.append("detail_boost", String(state.detailBoost));
       form.append("bg_fraction", "0.025");

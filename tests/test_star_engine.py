@@ -168,6 +168,19 @@ class TestStarEngine(unittest.TestCase):
         self.assertTrue(res_subj["bg_removed"])
         self.assertFalse(res_subj["face_mode"])
 
+    def test_serverless_fallback_without_torch_works_cleanly(self) -> None:
+        # Simulate Vercel environment where PyTorch/DeepLabV3 is not installed
+        img = Image.new("RGB", (320, 240), (195, 220, 248))
+        draw = ImageDraw.Draw(img)
+        draw.ellipse((110, 60, 210, 180), fill=(115, 80, 65))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+
+        with patch("star_engine._get_segmentation_bundle", return_value=None):
+            res = transform_image_to_stars(buf.getvalue(), star_count=1200, seed=17)
+        self.assertEqual(res["count"], 1200)
+        self.assertTrue(res["bg_removed"])
+
     def test_invalid_image_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):
             transform_image_to_stars(b"not-an-image")
