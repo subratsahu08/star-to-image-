@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nocturne — Image Woven From Stars</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+
+<body>
+  <canvas id="sky-canvas" aria-label="Interactive starry night sky"></canvas>
+
+  <!-- Subtle top header pill -->
+  <header class="top-bar">
+    <div class="brand-pill">
+      <span class="brand-star" aria-hidden="true">✦</span>
+      <span class="brand-name">Nocturne</span>
+      <span class="divider">·</span>
+      <span id="star-badge" class="star-badge">10,000 stars</span>
+    </div>
+    <div id="status-pill" class="status-pill hidden" role="status" aria-live="polite">
+      <span class="pulse-dot"></span>
+      <span id="status-text">Weaving stars...</span>
+    </div>
+  </header>
+
+  <!-- Hidden file input -->
+  <input id="file-input" type="file" accept="image/*" hidden />
+
+  <!-- Initial sky prompt card -->
+  <section id="hero-card" class="hero-card" aria-label="Upload an image to form with stars">
+    <div class="hero-glow" aria-hidden="true"></div>
+    <h1 class="hero-title">Weave Any Image From These Stars</h1>
+    <p class="hero-subtitle">
+      Send your photo and watch the stars drifting across the moonlit sky gather into your image.
+    </p>
+    <div class="hero-actions">
+      <button id="upload-hero-btn" class="btn btn-primary" type="button">
+        <span class="btn-icon" aria-hidden="true">↑</span>
+        Send Your Image
+      </button>
+      <button id="sample-btn" class="btn btn-ghost" type="button">
+        Try Sample Art
+      </button>
+    </div>
+    <p class="drop-hint">or drag &amp; drop an image anywhere onto the night sky</p>
+  </section>
+
+  <!-- Floating dock shown after an image is loaded -->
+  <nav id="control-dock" class="control-dock hidden" aria-label="Star constellation controls">
+    <button id="upload-dock-btn" class="dock-btn dock-btn-primary" type="button" title="Send another image">
+      <span>↑</span>
+      <span class="dock-label">New Image</span>
+    </button>
+
+    <div class="segmented" role="group" aria-label="Star color mode">
+      <button class="seg-btn" data-color-mode="starlight" type="button">Starlight</button>
+      <button class="seg-btn" data-color-mode="tint" type="button">Soft Tint</button>
+      <button class="seg-btn active" data-color-mode="color" type="button">True Color</button>
+    </div>
+
+    <button id="replay-btn" class="dock-btn" type="button" title="Replay star assembly animation">
+      <span>↺</span>
+      <span class="dock-label">Replay</span>
+    </button>
+
+    <button id="peek-btn" class="dock-btn" type="button" title="Hold to peek at the original image">
+      <span>◐</span>
+      <span class="dock-label">Peek</span>
+    </button>
+
+    <button id="tune-btn" class="dock-btn" type="button" aria-expanded="false" title="Adjust star count and detail">
+      <span>⚙</span>
+      <span class="dock-label">Tune</span>
+    </button>
+
+    <button id="save-btn" class="dock-btn" type="button" title="Download starry sky PNG">
+      <span>↓</span>
+      <span class="dock-label">Save</span>
+    </button>
+
+    <button id="reset-btn" class="dock-btn dock-btn-muted" type="button" title="Release stars back to the night sky">
+      <span>✦</span>
+      <span class="dock-label">Sky</span>
+    </button>
+  </nav>
+
+  <!-- Tune popover -->
+  <aside id="tune-panel" class="tune-panel hidden" aria-label="Star tuning parameters">
+    <div class="tune-row">
+      <div class="tune-head">
+        <span>Framing</span>
+      </div>
+      <div class="chip-group" role="group" aria-label="Image framing mode">
+        <button class="chip active" data-focus-mode="auto" type="button">Faces Only</button>
+        <button class="chip" data-focus-mode="subject" type="button">Subject</button>
+        <button class="chip" data-focus-mode="full" type="button">Full Photo</button>
+      </div>
+    </div>
+
+    <div class="tune-row">
+      <div class="tune-head">
+        <span>Portrait Style</span>
+      </div>
+      <div class="chip-group chip-group-2" role="group" aria-label="Star portrait style">
+        <button class="chip active" data-star-style="auto" type="button">Photo Match</button>
+        <button class="chip" data-star-style="constellation" type="button">Line Sketch</button>
+      </div>
+    </div>
+
+    <div class="tune-row">
+      <div class="tune-head">
+        <span>Star Count</span>
+        <span id="count-val" class="tune-value">10,000</span>
+      </div>
+      <div class="chip-group" role="group" aria-label="Star count presets">
+        <button class="chip" data-star-count="6000" type="button">6,000</button>
+        <button class="chip active" data-star-count="10000" type="button">10,000</button>
+        <button class="chip" data-star-count="15000" type="button">15,000</button>
+      </div>
+    </div>
+
+    <div class="tune-row">
+      <div class="tune-head">
+        <label for="detail-slider">Sharpness &amp; Detail</label>
+        <span id="detail-val" class="tune-value">35%</span>
+      </div>
+      <input id="detail-slider" type="range" min="0" max="95" step="1" value="35" />
+    </div>
+
+    <div class="tune-toggles">
+      <label class="toggle-item">
+        <input id="invert-toggle" type="checkbox" />
+        <span>Invert (White-Bg Sketch)</span>
+      </label>
+      <label class="toggle-item">
+        <input id="moon-toggle" type="checkbox" checked />
+        <span>Show Moon</span>
+      </label>
+    </div>
+  </aside>
+
+  <!-- Drag & drop full-screen overlay -->
+  <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-frame">
+      <span class="drop-star">✦</span>
+      <p>Release your image to weave it from the stars</p>
+    </div>
+  </div>
+
+  <!-- Error toast -->
+  <div id="error-toast" class="error-toast hidden" role="alert"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+
+</html>
