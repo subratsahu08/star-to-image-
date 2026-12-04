@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import os
 import threading
@@ -24,26 +25,27 @@ SPECTRAL_PALETTE = np.array(
 )
 SPECTRAL_WEIGHTS = np.array([0.20, 0.38, 0.27, 0.15], dtype=np.float64)
 
-MAX_DETECT_DIM = 900
-MAX_PROCESS_DIM = 512
+MAX_DETECT_DIM = 720
+MAX_PROCESS_DIM = 384
 MIN_PROCESS_DIM = 96
 COCO_PERSON_CLASS = 15
 DEEPLAB_WEIGHTS_FILE = "deeplabv3_resnet101_coco-586e9e4e.pth"
 
-_CASCADE_CACHE: dict[str, cv2.CascadeClassifier] = {}
+_CASCADE_CACHE: dict[str, cv2.CascadeClassifier | None] = {}
 _SEG_LOCK = threading.Lock()
 _SEG_BUNDLE: tuple[Any, Any, Any] | None = None
 _SEG_UNAVAILABLE = False
 
 
-def _get_cascade(filename: str) -> cv2.CascadeClassifier:
-    """Load and cache an OpenCV Haar cascade classifier."""
-    cascade = _CASCADE_CACHE.get(filename)
-    if cascade is None:
-        path = os.path.join(cv2.data.haarcascades, filename)
-        cascade = cv2.CascadeClassifier(path)
-        _CASCADE_CACHE[filename] = cascade
-    return cascade
+def _get_cascade(filename: str) -> cv2.CascadeClassifier | None:
+    """Load and cache an OpenCV Haar cascade classifier safely."""
+    if filename in _CASCADE_CACHE:
+        return _CASCADE_CACHE[filename]
+    path = os.path.join(cv2.data.haarcascades, filename)
+    cascade = cv2.CascadeClassifier(path)
+    result = None if cascade.empty() else cascade
+    _CASCADE_CACHE[filename] = result
+    return result
 
 
 def _get_segmentation_bundle() -> tuple[Any, Any, Any] | None:
@@ -59,6 +61,9 @@ def _get_segmentation_bundle() -> tuple[Any, Any, Any] | None:
             return None
         if _SEG_BUNDLE is not None:
             return _SEG_BUNDLE
+        if importlib.util.find_spec("torch") is None or importlib.util.find_spec("torchvision") is None:
+            _SEG_UNAVAILABLE = True
+            return None
         try:
             import torch
             from torchvision.models.segmentation import (
@@ -134,7 +139,7 @@ def _relax_star_positions(
     coords: np.ndarray,
     local_density: np.ndarray,
     aspect: float,
-    iterations: int = 6,
+    iterations: int = 4,
 ) -> np.ndarray:
     """Apply fast density-adaptive spatial repulsion via cKDTree to avoid clumping."""
     count = len(coords)
@@ -385,7 +390,7 @@ def _grabcut_mask(rgb: np.ndarray) -> np.ndarray | None:
         return None
 
     bgr_u8 = cv2.cvtColor((np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
-    scale = 240.0 / float(max(h, w))
+    scale = min(1.0, 150.0 / float(max(h, w)))
     sw = max(24, int(round(w * scale)))
     sh = max(24, int(round(h * scale)))
     small = cv2.resize(bgr_u8, (sw, sh), interpolation=cv2.INTER_AREA)
@@ -398,15 +403,18 @@ def _grabcut_mask(rgb: np.ndarray) -> np.ndarray | None:
     gc_mask[:, -pad_x:] = cv2.GC_BGD
 
     lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)
-    border_pts = np.vstack(
+    border_all = np.vstack(
         [
-            lab[: max(4, sh // 16), :, :].reshape(-1, 3),
-            lab[:, : max(4, sw // 16), :].reshape(-1, 3),
-            lab[:, -max(4, sw // 16) :, :].reshape(-1, 3),
+            lab[: max(3, sh // 16), :, :].reshape(-1, 3),
+            lab[:, : max(3, sw // 16), :].reshape(-1, 3),
+            lab[:, -max(3, sw // 16) :, :].reshape(-1, 3),
         ]
-    )[::6]
-    diff = lab[:, :, None, :] - border_pts[None, None, :, :]
-    min_b = np.min(np.linalg.norm(diff, axis=3), axis=2)
+    )
+    step = max(1, len(border_all) // 40)
+    b_pts = border_all[::step][:40]
+    lab_flat = lab.reshape(-1, 3)
+    dist2 = ((lab_flat[:, None, :] - b_pts[None, :, :]) ** 2).sum(axis=2)
+    min_b = np.sqrt(dist2.min(axis=1)).reshape(sh, sw)
 
     ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
     skin = (
@@ -425,7 +433,7 @@ def _grabcut_mask(rgb: np.ndarray) -> np.ndarray | None:
     bgd_model = np.zeros((1, 65), dtype=np.float64)
     fgd_model = np.zeros((1, 65), dtype=np.float64)
     try:
-        cv2.grabCut(small, gc_mask, None, bgd_model, fgd_model, 4, cv2.GC_INIT_WITH_MASK)
+        cv2.grabCut(small, gc_mask, None, bgd_model, fgd_model, 2, cv2.GC_INIT_WITH_MASK)
     except cv2.error:
         return None
 
@@ -526,11 +534,17 @@ def _map_rotated_box(
 
 
 def _detect_faces(rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
-    """Detect human faces on the background-removed image across lighting & angle passes."""
+    """Detect human faces on a 440px downscaled background-removed image for fast serverless latency."""
     h, w = rgb.shape[:2]
-    gray = cv2.cvtColor((np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2GRAY)
-    min_dim = min(h, w)
-    min_face = max(28, int(round(min_dim * 0.055)))
+    det_scale = min(1.0, 440.0 / float(max(h, w)))
+    dw = max(32, int(round(w * det_scale)))
+    dh = max(32, int(round(h * det_scale)))
+
+    gray_full = cv2.cvtColor((np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+    gray = cv2.resize(gray_full, (dw, dh), interpolation=cv2.INTER_AREA) if det_scale < 1.0 else gray_full
+
+    min_dim = min(dh, dw)
+    min_face = max(24, int(round(min_dim * 0.06)))
     if min_face >= min_dim:
         return []
 
@@ -539,45 +553,60 @@ def _detect_faces(rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
 
     raw_boxes: list[tuple[int, int, int, int]] = []
     alt2 = _get_cascade("haarcascade_frontalface_alt2.xml")
-    for candidate_gray in (gray, clahe_gray, gamma_gray):
-        found = alt2.detectMultiScale(
-            candidate_gray, scaleFactor=1.05, minNeighbors=4, minSize=(min_face, min_face)
-        )
-        if len(found) > 0:
-            raw_boxes.extend((int(x), int(y), int(bw), int(bh)) for (x, y, bw, bh) in found)
-            break
+    if alt2 is not None:
+        for candidate_gray in (gray, clahe_gray, gamma_gray):
+            found = alt2.detectMultiScale(
+                candidate_gray, scaleFactor=1.08, minNeighbors=4, minSize=(min_face, min_face)
+            )
+            if len(found) > 0:
+                raw_boxes.extend((int(x), int(y), int(bw), int(bh)) for (x, y, bw, bh) in found)
+                break
 
     if not raw_boxes:
         default_fc = _get_cascade("haarcascade_frontalface_default.xml")
-        found_def = default_fc.detectMultiScale(
-            clahe_gray, scaleFactor=1.06, minNeighbors=5, minSize=(min_face, min_face)
-        )
-        if len(found_def) > 0:
-            raw_boxes.extend((int(x), int(y), int(bw), int(bh)) for (x, y, bw, bh) in found_def)
+        if default_fc is not None:
+            found_def = default_fc.detectMultiScale(
+                clahe_gray, scaleFactor=1.08, minNeighbors=5, minSize=(min_face, min_face)
+            )
+            if len(found_def) > 0:
+                raw_boxes.extend((int(x), int(y), int(bw), int(bh)) for (x, y, bw, bh) in found_def)
 
     if not raw_boxes:
         prof_fc = _get_cascade("haarcascade_profileface.xml")
-        for g_src, is_flip in ((clahe_gray, False), (cv2.flip(clahe_gray, 1), True)):
-            found_p = prof_fc.detectMultiScale(
-                g_src, scaleFactor=1.06, minNeighbors=4, minSize=(min_face, min_face)
-            )
-            for (x, y, bw, bh) in found_p:
-                rx = int(w - x - bw) if is_flip else int(x)
-                raw_boxes.append((rx, int(y), int(bw), int(bh)))
+        if prof_fc is not None:
+            for g_src, is_flip in ((clahe_gray, False), (cv2.flip(clahe_gray, 1), True)):
+                found_p = prof_fc.detectMultiScale(
+                    g_src, scaleFactor=1.08, minNeighbors=4, minSize=(min_face, min_face)
+                )
+                for (x, y, bw, bh) in found_p:
+                    rx = int(dw - x - bw) if is_flip else int(x)
+                    raw_boxes.append((rx, int(y), int(bw), int(bh)))
 
-    if not raw_boxes:
-        for angle in (-28.0, -16.0, 16.0, 28.0):
+    if not raw_boxes and alt2 is not None:
+        for angle in (-22.0, 22.0):
             rot_g, inv_mat = _rotate_gray_with_matrix(clahe_gray, angle)
             found_r = alt2.detectMultiScale(
-                rot_g, scaleFactor=1.06, minNeighbors=4, minSize=(min_face, min_face)
+                rot_g, scaleFactor=1.09, minNeighbors=4, minSize=(min_face, min_face)
             )
             for (x, y, bw, bh) in found_r:
-                raw_boxes.append(_map_rotated_box((int(x), int(y), int(bw), int(bh)), inv_mat, w, h))
+                raw_boxes.append(_map_rotated_box((int(x), int(y), int(bw), int(bh)), inv_mat, dw, dh))
 
     if not raw_boxes:
         return []
 
-    deduped = _nms_boxes(raw_boxes)
+    # Map bounding boxes back from detection resolution to full working image coordinates
+    inv_scale_x = float(w) / float(dw)
+    inv_scale_y = float(h) / float(dh)
+    scaled_boxes = [
+        (
+            int(round(bx * inv_scale_x)),
+            int(round(by * inv_scale_y)),
+            max(8, int(round(bw * inv_scale_x))),
+            max(8, int(round(bh * inv_scale_y))),
+        )
+        for (bx, by, bw, bh) in raw_boxes
+    ]
+    deduped = _nms_boxes(scaled_boxes)
     max_w = max(b[2] for b in deduped)
     return [b for b in deduped if b[2] >= 0.35 * max_w]
 
@@ -1053,7 +1082,8 @@ def transform_image_to_stars(
     rho_map = prob.reshape(h, w) * float(h * w)
     local_rho = _bilinear_sample(rho_map, px, py)
 
-    norm_coords = _relax_star_positions(norm_coords, local_rho, aspect=aspect, iterations=6)
+    relax_iters = 4 if total_stars >= 8000 else 5
+    norm_coords = _relax_star_positions(norm_coords, local_rho, aspect=aspect, iterations=relax_iters)
     px_final = np.clip(norm_coords[:, 0] * float(w - 1), 0.0, float(w - 1))
     py_final = np.clip(norm_coords[:, 1] * float(h - 1), 0.0, float(h - 1))
 

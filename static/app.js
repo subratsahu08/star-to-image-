@@ -892,11 +892,23 @@
   }
 
   // API Helpers
+  async function readErrorDetail(resp, fallback) {
+    const rawText = await resp.text().catch(() => "");
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && parsed.detail) return String(parsed.detail);
+    } catch {
+      // Non-JSON response (e.g., proxy 504/413/500)
+    }
+    const clean = rawText.replace(/<[^>]+>/g, " ").trim().slice(0, 120);
+    return clean ? `HTTP ${resp.status}: ${clean}` : `${fallback} (HTTP ${resp.status})`;
+  }
+
   async function loadInitialSky(starCount = state.starCount) {
     showStatus("Illuminating night sky...");
     try {
       const resp = await fetch(`/api/sky?star_count=${encodeURIComponent(starCount)}`);
-      if (!resp.ok) throw new Error("Failed to load initial starfield.");
+      if (!resp.ok) throw new Error(await readErrorDetail(resp, "Failed to load initial starfield."));
       const data = await resp.json();
       applySkyPayload(data);
     } catch (err) {
@@ -907,8 +919,8 @@
   }
 
   async function prepareUploadFile(file) {
-    const MAX_VERCEL_SAFE_BYTES = 3.2 * 1024 * 1024;
-    if (file.size <= MAX_VERCEL_SAFE_BYTES) {
+    const MAX_UPLOAD_BYTES = 1.4 * 1024 * 1024;
+    if (file.size <= MAX_UPLOAD_BYTES) {
       return file;
     }
 
@@ -938,7 +950,7 @@
       const blob = await new Promise((resolve) => off.toBlob(resolve, mime, 0.90));
       if (!blob) return file;
 
-      if (blob.size > MAX_VERCEL_SAFE_BYTES && mime === "image/png") {
+      if (blob.size > MAX_UPLOAD_BYTES && mime === "image/png") {
         const jpgBlob = await new Promise((resolve) => off.toBlob(resolve, "image/jpeg", 0.90));
         if (jpgBlob) return new File([jpgBlob], "upload.jpg", { type: "image/jpeg" });
       }
@@ -986,8 +998,7 @@
       });
 
       if (!resp.ok) {
-        const errBody = await resp.json().catch(() => ({}));
-        throw new Error(errBody.detail || "Unable to transform this image.");
+        throw new Error(await readErrorDetail(resp, "Unable to transform this image."));
       }
 
       const payload = await resp.json();
