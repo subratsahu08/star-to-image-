@@ -232,6 +232,28 @@ class TestStarEngine(unittest.TestCase):
             star_engine._CASCADE_CACHE.clear()
             star_engine._CASCADE_CACHE.update(saved_cache)
 
+    def test_onnx_segmentation_loads_and_infers_without_torch_or_scipy(self) -> None:
+        if star_engine.cv2 is None or not hasattr(star_engine.cv2, "dnn"):
+            self.skipTest("opencv-python-headless DNN not installed")
+        net = star_engine._get_onnx_seg_net()
+        self.assertIsNotNone(net)
+        sample_rgb = np.full((180, 240, 3), 0.7, dtype=np.float32)
+        with (
+            patch("star_engine.cKDTree", None),
+            patch("star_engine._get_segmentation_bundle", return_value=None),
+        ):
+            # Must execute ONNX forward pass cleanly without raising
+            res_mask = star_engine._predict_onnx_seg_mask(sample_rgb)
+            self.assertTrue(res_mask is None or (len(res_mask) == 2 and res_mask[0].shape == (180, 240)))
+            img = Image.new("RGB", (260, 200), (200, 220, 245))
+            draw = ImageDraw.Draw(img)
+            draw.ellipse((80, 40, 180, 160), fill=(120, 85, 70))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            res = transform_image_to_stars(buf.getvalue(), star_count=1200, seed=31)
+        self.assertEqual(res["count"], 1200)
+        self.assertTrue(res["bg_removed"])
+
     def test_invalid_image_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):
             transform_image_to_stars(b"not-an-image")

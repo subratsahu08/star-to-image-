@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-import importlib.util
 from pathlib import Path
 import threading
 import traceback
@@ -22,9 +21,8 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Pre-warm the local background segmentation model only when PyTorch is installed."""
-    if importlib.util.find_spec("torch") is not None:
-        threading.Thread(target=warm_background_remover, daemon=True).start()
+    """Pre-warm the available background segmentation model without blocking startup."""
+    threading.Thread(target=warm_background_remover, daemon=True).start()
     yield
 
 

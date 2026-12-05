@@ -38,16 +38,24 @@ SPECTRAL_PALETTE = np.array(
 )
 SPECTRAL_WEIGHTS = np.array([0.20, 0.38, 0.27, 0.15], dtype=np.float64)
 
-MAX_DETECT_DIM = 720
-MAX_PROCESS_DIM = 384
+MAX_DETECT_DIM = 840
+MAX_PROCESS_DIM = 512
 MIN_PROCESS_DIM = 96
 COCO_PERSON_CLASS = 15
 DEEPLAB_WEIGHTS_FILE = "deeplabv3_resnet101_coco-586e9e4e.pth"
+ONNX_SEG_MODEL_FILE = "lraspp_mobilenet_v3_large.onnx"
+ONNX_SEG_INPUT_SIZE = 352
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 _CASCADE_CACHE: dict[str, Any] = {}
 _SEG_LOCK = threading.Lock()
 _SEG_BUNDLE: tuple[Any, Any, Any] | None = None
 _SEG_UNAVAILABLE = False
+_ONNX_LOCK = threading.Lock()
+_ONNX_INFER_LOCK = threading.Lock()
+_ONNX_NET: Any | None = None
+_ONNX_UNAVAILABLE = False
 
 
 # ---------------------------------------------------------------------------
@@ -283,9 +291,39 @@ def _get_segmentation_bundle() -> tuple[Any, Any, Any] | None:
             return None
 
 
+def _get_onnx_seg_net() -> Any | None:
+    """Lazily load bundled LRASPP MobileNetV3 COCO ONNX model via OpenCV DNN."""
+    global _ONNX_NET, _ONNX_UNAVAILABLE
+    if cv2 is None or not hasattr(cv2, "dnn"):
+        return None
+    if _ONNX_UNAVAILABLE:
+        return None
+    if _ONNX_NET is not None:
+        return _ONNX_NET
+
+    with _ONNX_LOCK:
+        if _ONNX_UNAVAILABLE:
+            return None
+        if _ONNX_NET is not None:
+            return _ONNX_NET
+        model_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "models", ONNX_SEG_MODEL_FILE
+        )
+        if not os.path.exists(model_path):
+            _ONNX_UNAVAILABLE = True
+            return None
+        try:
+            net = cv2.dnn.readNetFromONNX(model_path)
+            _ONNX_NET = net
+            return _ONNX_NET
+        except Exception:
+            _ONNX_UNAVAILABLE = True
+            return None
+
+
 def warm_background_remover() -> bool:
-    """Pre-load the segmentation model so the first local upload responds fast."""
-    return _get_segmentation_bundle() is not None
+    """Pre-load the local PyTorch DeepLabV3 or bundled ONNX COCO segmentation model."""
+    return (_get_segmentation_bundle() is not None) or (_get_onnx_seg_net() is not None)
 
 
 # ---------------------------------------------------------------------------
@@ -590,8 +628,32 @@ def _decode_image_arrays(image_bytes: bytes) -> tuple[np.ndarray, np.ndarray, in
     return rgb, alpha_arr, orig_w, orig_h
 
 
+def _finalize_coco_mask(
+    person_prob: np.ndarray,
+    fg_prob: np.ndarray,
+    target_w: int,
+    target_h: int,
+) -> tuple[np.ndarray, bool] | None:
+    """Convert raw COCO person/foreground probabilities into a feathered [0, 1] alpha mask."""
+    person_area = float((person_prob > 0.45).mean())
+    if person_area >= 0.015 and float(person_prob.max()) > 0.65:
+        raw_mask = person_prob
+        is_person = True
+    else:
+        fg_area = float((fg_prob > 0.45).mean())
+        if fg_area < 0.015 or fg_area > 0.90 or float(fg_prob.max()) <= 0.72:
+            return None
+        raw_mask = fg_prob
+        is_person = False
+
+    resized = _resize_array(raw_mask.astype(np.float32), target_w, target_h, downsample=False)
+    clean_mask = np.clip((resized - np.float32(0.30)) / np.float32(0.50), 0.0, 1.0).astype(np.float32)
+    clean_mask = _gaussian_blur(clean_mask, 1.8)
+    return clean_mask, is_person
+
+
 def _predict_deeplab_mask(rgb: np.ndarray) -> tuple[np.ndarray, bool] | None:
-    """Segment the primary person or foreground COCO object using cached DeepLabV3."""
+    """Segment the primary person or foreground COCO object using cached PyTorch DeepLabV3."""
     bundle = _get_segmentation_bundle()
     if bundle is None:
         return None
@@ -609,21 +671,45 @@ def _predict_deeplab_mask(rgb: np.ndarray) -> tuple[np.ndarray, bool] | None:
         person_prob = probs[COCO_PERSON_CLASS].detach().cpu().numpy()
         fg_prob = (1.0 - probs[0]).detach().cpu().numpy()
 
-    person_area = float((person_prob > 0.45).mean())
-    if person_area >= 0.015 and float(person_prob.max()) > 0.65:
-        raw_mask = person_prob
-        is_person = True
-    else:
-        fg_area = float((fg_prob > 0.45).mean())
-        if fg_area < 0.015 or fg_area > 0.90 or float(fg_prob.max()) <= 0.72:
-            return None
-        raw_mask = fg_prob
-        is_person = False
+    return _finalize_coco_mask(person_prob, fg_prob, w, h)
 
-    resized = _resize_array(raw_mask.astype(np.float32), w, h, downsample=False)
-    clean_mask = np.clip((resized - np.float32(0.30)) / np.float32(0.50), 0.0, 1.0).astype(np.float32)
-    clean_mask = _gaussian_blur(clean_mask, 1.8)
-    return clean_mask, is_person
+
+def _predict_onnx_seg_mask(rgb: np.ndarray) -> tuple[np.ndarray, bool] | None:
+    """Segment the primary person or COCO object via bundled LRASPP ONNX inside cv2.dnn."""
+    net = _get_onnx_seg_net()
+    if net is None:
+        return None
+
+    h, w = rgb.shape[:2]
+    s = ONNX_SEG_INPUT_SIZE
+    scale = float(s) / float(max(h, w))
+    rw = max(8, int(round(w * scale)))
+    rh = max(8, int(round(h * scale)))
+    resized = _resize_array(rgb, rw, rh, downsample=(max(h, w) > s))
+
+    canvas = np.empty((s, s, 3), dtype=np.float32)
+    canvas[:] = _IMAGENET_MEAN
+    px0 = (s - rw) // 2
+    py0 = (s - rh) // 2
+    canvas[py0 : py0 + rh, px0 : px0 + rw] = resized
+
+    norm = (canvas - _IMAGENET_MEAN) / _IMAGENET_STD
+    blob = np.transpose(norm, (2, 0, 1))[None, ...].astype(np.float32)
+
+    try:
+        with _ONNX_INFER_LOCK:
+            net.setInput(blob)
+            logits = net.forward()[0]
+    except Exception:
+        return None
+
+    logits_crop = logits[:, py0 : py0 + rh, px0 : px0 + rw]
+    logits_s = logits_crop - logits_crop.max(axis=0, keepdims=True)
+    exp_l = np.exp(logits_s)
+    probs = exp_l / np.maximum(exp_l.sum(axis=0, keepdims=True), np.float32(1e-6))
+    person_prob = probs[COCO_PERSON_CLASS].astype(np.float32)
+    fg_prob = (np.float32(1.0) - probs[0]).astype(np.float32)
+    return _finalize_coco_mask(person_prob, fg_prob, w, h)
 
 
 def _grabcut_mask(rgb: np.ndarray) -> np.ndarray | None:
@@ -765,6 +851,8 @@ def _remove_background_first(
         return rgb, alpha_mask, False, False
 
     seg_res = _predict_deeplab_mask(rgb)
+    if seg_res is None:
+        seg_res = _predict_onnx_seg_mask(rgb)
     if seg_res is not None:
         fg_mask, is_person = seg_res
         return (rgb * fg_mask[..., None]).astype(np.float32), (alpha_mask * fg_mask).astype(np.float32), True, is_person
@@ -846,7 +934,7 @@ def _detect_faces(rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
         return []
 
     h, w = rgb.shape[:2]
-    det_scale = min(1.0, 440.0 / float(max(h, w)))
+    det_scale = min(1.0, 560.0 / float(max(h, w)))
     dw = max(32, int(round(w * det_scale)))
     dh = max(32, int(round(h * det_scale)))
 
@@ -854,7 +942,7 @@ def _detect_faces(rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
     gray = cv2.resize(gray_full, (dw, dh), interpolation=cv2.INTER_AREA) if det_scale < 1.0 else gray_full
 
     min_dim = min(dh, dw)
-    min_face = max(24, int(round(min_dim * 0.06)))
+    min_face = max(24, int(round(min_dim * 0.055)))
     if min_face >= min_dim:
         return []
 
@@ -866,7 +954,7 @@ def _detect_faces(rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
     if alt2 is not None:
         for candidate_gray in (gray, clahe_gray, gamma_gray):
             found = alt2.detectMultiScale(
-                candidate_gray, scaleFactor=1.08, minNeighbors=4, minSize=(min_face, min_face)
+                candidate_gray, scaleFactor=1.06, minNeighbors=4, minSize=(min_face, min_face)
             )
             if len(found) > 0:
                 raw_boxes.extend((int(x), int(y), int(bw), int(bh)) for (x, y, bw, bh) in found)
@@ -876,7 +964,7 @@ def _detect_faces(rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
         default_fc = _get_cascade("haarcascade_frontalface_default.xml")
         if default_fc is not None:
             found_def = default_fc.detectMultiScale(
-                clahe_gray, scaleFactor=1.08, minNeighbors=5, minSize=(min_face, min_face)
+                clahe_gray, scaleFactor=1.06, minNeighbors=5, minSize=(min_face, min_face)
             )
             if len(found_def) > 0:
                 raw_boxes.extend((int(x), int(y), int(bw), int(bh)) for (x, y, bw, bh) in found_def)
@@ -886,17 +974,20 @@ def _detect_faces(rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
         if prof_fc is not None:
             for g_src, is_flip in ((clahe_gray, False), (cv2.flip(clahe_gray, 1), True)):
                 found_p = prof_fc.detectMultiScale(
-                    g_src, scaleFactor=1.08, minNeighbors=4, minSize=(min_face, min_face)
+                    g_src, scaleFactor=1.06, minNeighbors=4, minSize=(min_face, min_face)
                 )
                 for (x, y, bw, bh) in found_p:
                     rx = int(dw - x - bw) if is_flip else int(x)
                     raw_boxes.append((rx, int(y), int(bw), int(bh)))
 
-    if not raw_boxes and alt2 is not None:
-        for angle in (-22.0, 22.0):
+    if alt2 is not None and len(raw_boxes) <= 1:
+        # Also sweep angled heads so leaning partners in couple portraits are not missed
+        rot_angles = (-26.0, -14.0, 14.0, 26.0) if not raw_boxes else (-24.0, 24.0)
+        rot_neighbors = 4 if not raw_boxes else 5
+        for angle in rot_angles:
             rot_g, inv_mat = _rotate_gray_with_matrix(clahe_gray, angle)
             found_r = alt2.detectMultiScale(
-                rot_g, scaleFactor=1.09, minNeighbors=4, minSize=(min_face, min_face)
+                rot_g, scaleFactor=1.07, minNeighbors=rot_neighbors, minSize=(min_face, min_face)
             )
             for (x, y, bw, bh) in found_r:
                 raw_boxes.append(_map_rotated_box((int(x), int(y), int(bw), int(bh)), inv_mat, dw, dh))
@@ -969,15 +1060,17 @@ def _extract_head_fallback_from_fg(
     alpha_fg: np.ndarray,
     is_person: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float], bool] | None:
-    """Isolate top head crop only for confirmed COCO persons; otherwise keep subject intact."""
+    """Crop upper half only for tall full-body standing persons when Haar is empty; keep portraits/couples intact."""
     if is_person:
         h, w = rgb_fg.shape[:2]
         ys, xs = np.where(alpha_fg > 0.25)
         if len(xs) >= 16 and len(ys) >= 16:
             fx0, fx1 = int(xs.min()), int(xs.max())
             fy0, fy1 = int(ys.min()), int(ys.max())
-            if (fy1 - fy0) > 40:
-                head_bottom = fy0 + int(round((fy1 - fy0) * 0.46))
+            fg_w = fx1 - fx0
+            fg_h = fy1 - fy0
+            if fg_h > int(round(0.78 * h)) and fg_w < int(round(0.65 * fg_h)) and fg_h > 40:
+                head_bottom = fy0 + int(round(fg_h * 0.48))
                 _, head_xs = np.where(alpha_fg[fy0:head_bottom, fx0:fx1] > 0.25)
                 if len(head_xs) > 16:
                     x_min = max(0, fx0 + int(head_xs.min()) - 8)
@@ -1316,7 +1409,7 @@ def transform_image_to_stars(
     rho_map = prob.reshape(h, w) * float(h * w)
     local_rho = _bilinear_sample(rho_map, px, py)
 
-    relax_iters = 4 if total_stars >= 8000 else 5
+    relax_iters = 5 if total_stars >= 8000 else 6
     norm_coords = _relax_star_positions(norm_coords, local_rho, aspect=aspect, iterations=relax_iters)
     px_final = np.clip(norm_coords[:, 0] * float(w - 1), 0.0, float(w - 1))
     py_final = np.clip(norm_coords[:, 1] * float(h - 1), 0.0, float(h - 1))
