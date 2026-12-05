@@ -10,6 +10,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
+import star_engine
 from app import app
 from star_engine import generate_initial_sky, transform_image_to_stars
 
@@ -150,14 +151,17 @@ class TestStarEngine(unittest.TestCase):
         buf = io.BytesIO()
         img.save(buf, format="PNG")
 
-        with patch("star_engine._detect_faces", return_value=[]):
+        with (
+            patch("star_engine._detect_faces", return_value=[]),
+            patch("star_engine._get_segmentation_bundle", return_value=None),
+        ):
             res = transform_image_to_stars(
                 buf.getvalue(), star_count=1500, focus_mode="auto", seed=13
             )
         self.assertEqual(res["count"], 1500)
-        self.assertTrue(res["face_mode"])
+        self.assertFalse(res["face_mode"])
         self.assertTrue(res["bg_removed"])
-        # GrabCut + skin head fallback must crop tightly around the head and exclude left sky
+        # GrabCut + tight subject fallback must crop tightly around the subject and exclude left sky
         self.assertGreater(res["crop_box"][0], 0.35)
         self.assertLess(res["crop_box"][2], 0.55)
 
@@ -204,9 +208,29 @@ class TestStarEngine(unittest.TestCase):
 
         self.assertEqual(res_face["count"], 1500)
         self.assertTrue(res_face["bg_removed"])
-        self.assertTrue(res_face["face_mode"])
+        self.assertFalse(res_face["face_mode"])
+        self.assertLess(res_face["crop_box"][2], 0.7)
         self.assertEqual(res_const["count"], 1500)
         self.assertEqual(res_full["count"], 1200)
+
+    def test_get_cascade_loads_from_bundled_cascades_dir(self) -> None:
+        if star_engine.cv2 is None:
+            self.skipTest("opencv-python-headless not installed")
+        saved_cache = dict(star_engine._CASCADE_CACHE)
+        try:
+            star_engine._CASCADE_CACHE.clear()
+            with patch.object(star_engine.cv2, "data", None):
+                for name in (
+                    "haarcascade_frontalface_alt2.xml",
+                    "haarcascade_frontalface_default.xml",
+                    "haarcascade_profileface.xml",
+                ):
+                    cascade = star_engine._get_cascade(name)
+                    self.assertIsNotNone(cascade, f"Expected bundled cascade {name} to load")
+                    self.assertFalse(cascade.empty())
+        finally:
+            star_engine._CASCADE_CACHE.clear()
+            star_engine._CASCADE_CACHE.update(saved_cache)
 
     def test_invalid_image_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):

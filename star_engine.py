@@ -221,19 +221,27 @@ def _get_cascade(filename: str) -> Any | None:
         return None
     if filename in _CASCADE_CACHE:
         return _CASCADE_CACHE[filename]
+
+    candidate_dirs = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "cascades")]
     data_mod = getattr(cv2, "data", None)
-    casc_dir = getattr(data_mod, "haarcascades", None) if data_mod is not None else None
-    if not casc_dir:
-        _CASCADE_CACHE[filename] = None
-        return None
-    path = os.path.join(casc_dir, filename)
-    if not os.path.exists(path):
-        _CASCADE_CACHE[filename] = None
-        return None
-    cascade = cv2.CascadeClassifier(path)
-    result = None if cascade.empty() else cascade
-    _CASCADE_CACHE[filename] = result
-    return result
+    cv2_casc_dir = getattr(data_mod, "haarcascades", None) if data_mod is not None else None
+    if cv2_casc_dir:
+        candidate_dirs.append(cv2_casc_dir)
+
+    for casc_dir in candidate_dirs:
+        path = os.path.join(casc_dir, filename)
+        if not os.path.exists(path):
+            continue
+        try:
+            cascade = cv2.CascadeClassifier(path)
+            if not cascade.empty():
+                _CASCADE_CACHE[filename] = cascade
+                return cascade
+        except Exception:
+            continue
+
+    _CASCADE_CACHE[filename] = None
+    return None
 
 
 def _get_segmentation_bundle() -> tuple[Any, Any, Any] | None:
@@ -961,90 +969,37 @@ def _extract_head_fallback_from_fg(
     alpha_fg: np.ndarray,
     is_person: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float], bool] | None:
-    """Isolate upper face/head skin clusters (works even without OpenCV Haar)."""
-    h, w = rgb_fg.shape[:2]
-    ys, xs = np.where(alpha_fg > 0.25)
-    if len(xs) < 16 or len(ys) < 16:
-        return None
-
-    # Downscale to <=140px for fast connected-components skin head clustering
-    scale = min(1.0, 140.0 / float(max(h, w)))
-    sw = max(16, int(round(w * scale)))
-    sh = max(16, int(round(h * scale)))
-    rgb_s = _resize_array(rgb_fg, sw, sh, downsample=True) if scale < 1.0 else rgb_fg
-    alpha_s = _resize_array(alpha_fg, sw, sh, downsample=True) if scale < 1.0 else alpha_fg
-
-    skin = (alpha_s > 0.35) & _skin_mask_rgb(rgb_s)
-    fx0, fx1 = int(xs.min()), int(xs.max())
-    fy0, fy1 = int(ys.min()), int(ys.max())
-    upper_cut_s = int(round((fy0 + (fy1 - fy0) * 0.58) * (sh / float(h))))
-    skin[upper_cut_s:, :] = False
-
-    fg_area = float((alpha_s > 0.35).sum())
-    if float(skin.sum()) >= max(16.0, 0.015 * fg_area):
-        comps = _connected_component_boxes(skin)
-        if comps:
-            max_area = max(c[4] for c in comps)
-            if max_area >= 12:
-                inv_x = float(w) / float(sw)
-                inv_y = float(h) / float(sh)
-                yy, xx = np.mgrid[0:h, 0:w]
-                head_m = np.zeros((h, w), dtype=np.float32)
-                x_min, y_min, x_max, y_max = w, h, 0, 0
-                for sx, sy, sw_b, sh_b, s_area in comps:
-                    if s_area < max(12, int(0.22 * max_area)):
-                        continue
-                    cx = (sx + 0.50 * sw_b) * inv_x
-                    cy = (sy + 0.36 * min(sh_b, sw_b * 1.45)) * inv_y
-                    rx = max(0.76 * sw_b * inv_x, 0.11 * w)
-                    ry = max(min(0.92 * sh_b * inv_y, rx * 1.32), 0.15 * h)
-                    x_min = min(x_min, max(0, int(np.floor(cx - rx * 1.15))))
-                    x_max = max(x_max, min(w, int(np.ceil(cx + rx * 1.15))))
-                    y_min = min(y_min, max(0, int(np.floor(cy - ry * 1.15))))
-                    y_max = max(y_max, min(h, int(np.ceil(cy + ry * 1.15))))
-                    dist = np.hypot((xx - cx) / rx, (yy - cy) / ry)
-                    m = np.clip((1.0 - dist) / (1.0 - 0.62), 0.0, 1.0).astype(np.float32)
-                    m = m * m * (np.float32(3.0) - np.float32(2.0) * m)
-                    head_m = np.maximum(head_m, m)
-                if x_max - x_min >= 16 and y_max - y_min >= 16:
+    """Isolate top head crop only for confirmed COCO persons; otherwise keep subject intact."""
+    if is_person:
+        h, w = rgb_fg.shape[:2]
+        ys, xs = np.where(alpha_fg > 0.25)
+        if len(xs) >= 16 and len(ys) >= 16:
+            fx0, fx1 = int(xs.min()), int(xs.max())
+            fy0, fy1 = int(ys.min()), int(ys.max())
+            if (fy1 - fy0) > 40:
+                head_bottom = fy0 + int(round((fy1 - fy0) * 0.46))
+                _, head_xs = np.where(alpha_fg[fy0:head_bottom, fx0:fx1] > 0.25)
+                if len(head_xs) > 16:
+                    x_min = max(0, fx0 + int(head_xs.min()) - 8)
+                    x_max = min(w, fx0 + int(head_xs.max()) + 8)
+                    y_min = max(0, fy0 - 8)
+                    y_max = min(h, head_bottom)
                     crop_box = [
                         round(x_min / float(w), 4),
                         round(y_min / float(h), 4),
                         round((x_max - x_min) / float(w), 4),
                         round((y_max - y_min) / float(h), 4),
                     ]
+                    mask = np.ones((y_max - y_min, x_max - x_min), dtype=np.float32)
+                    fade_h = max(8, int(round((y_max - y_min) * 0.22)))
+                    mask[-fade_h:, :] *= np.linspace(1.0, 0.0, fade_h, dtype=np.float32)[:, None]
                     return (
                         rgb_fg[y_min:y_max, x_min:x_max],
                         alpha_fg[y_min:y_max, x_min:x_max],
-                        head_m[y_min:y_max, x_min:x_max],
+                        mask,
                         crop_box,
                         True,
                     )
-
-    if is_person and (fy1 - fy0) > 40:
-        head_bottom = fy0 + int(round((fy1 - fy0) * 0.46))
-        _, head_xs = np.where(alpha_fg[fy0:head_bottom, fx0:fx1] > 0.25)
-        if len(head_xs) > 16:
-            x_min = max(0, fx0 + int(head_xs.min()) - 8)
-            x_max = min(w, fx0 + int(head_xs.max()) + 8)
-            y_min = max(0, fy0 - 8)
-            y_max = min(h, head_bottom)
-            crop_box = [
-                round(x_min / float(w), 4),
-                round(y_min / float(h), 4),
-                round((x_max - x_min) / float(w), 4),
-                round((y_max - y_min) / float(h), 4),
-            ]
-            mask = np.ones((y_max - y_min, x_max - x_min), dtype=np.float32)
-            fade_h = max(8, int(round((y_max - y_min) * 0.22)))
-            mask[-fade_h:, :] *= np.linspace(1.0, 0.0, fade_h, dtype=np.float32)[:, None]
-            return (
-                rgb_fg[y_min:y_max, x_min:x_max],
-                alpha_fg[y_min:y_max, x_min:x_max],
-                mask,
-                crop_box,
-                True,
-            )
 
     return _crop_tight_subject(rgb_fg, alpha_fg)
 
